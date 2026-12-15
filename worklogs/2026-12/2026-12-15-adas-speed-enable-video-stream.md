@@ -25,10 +25,10 @@
    - `AdasProcImpl::UpdateImage` → `SceneFlowImpl::UpdateImage` 将图像分发给目标检测（`obj_detector_`）和车道线检测（`curve_detector_`），结果分别写入 `buf_video_object_` 和 `buf_video_curve_`。
    - `SensorSynchronizer::Impl::SyncVideoInfo`（`sensor_sync.cpp:184-238`）通过 `SyncRead(std::chrono::milliseconds(500))` 阻塞等待 `buf_video_curve_` 和 `buf_video_object_` 同时非空，并做时间戳对齐（`|video_objs_tick - video_curves_tick| <= 150`）。若 500ms 内等不到数据，则打印 `SyncVideoInfo timeout`。
 
-## 3. 代码层面与原理层面的根因
+## 3. 代码层面与原理层面的根因（含修改前后对比）
 
 ### 根因一：状态机不可逆锁死（最致命）
-- **原代码**：
+- **修改前**：
   ```cpp
   if(speed_enable_ && (veispeed < 30 || veispeed > 120))
       is_connect_ = false;
@@ -37,15 +37,58 @@
       adas_proc_->UpdateImage(img.data, ac::GetImageSize(img.header), tickcount);
   }
   ```
-- **原理分析**：`is_connect_` 是全局视频连接状态标志。原代码将“连接状态”与“车速门限”强耦合，且**只有置 `false` 的分支，没有任何恢复 `is_connect_ = true` 的逻辑**。只要任意一帧（例如刚启动时初始值或瞬时波动）触发越界，`is_connect_` 就会被永久锁死为 `false`。此后即使车速恢复正常，`UpdateImage` 也不会再被调用，下游 `buf_video_curve_` 与 `buf_video_object_` 彻底断流，必然持续触发 `SyncVideoInfo timeout`。
+  `is_connect_` 是全局视频连接状态标志。原代码将“连接状态”与“车速门限”强耦合，且**只有置 `false` 的分支，没有任何恢复 `is_connect_ = true` 的逻辑**。只要任意一帧触发越界，`is_connect_` 就会被永久锁死为 `false`，后续即使车速恢复正常也无法推帧。
+- **修改后**：
+  ```cpp
+  const bool connected = is_connect_.load();
+  const bool speed_allows_frames = !speed_enable_ ||
+      (speed >= min_speed_tenths_kmh && speed <= max_speed_tenths_kmh);
+  if (connected && speed_allows_frames)
+  {
+      adas_proc_->UpdateImage(img.data, ac::GetImageSize(img.header), tickcount);
+      ++video_frames_forwarded_;
+  }
+  ```
+- **为什么合理**：将控制面状态（`connected`）与数据面瞬时过滤条件（`speed_allows_frames`）完全解耦，不修改 `is_connect_`。车速越界时仅跳过当前帧，车速回到正常区间后下一帧立即自动恢复推流，消除了状态锁死。
 
 ### 根因二：物理量纲/单位错配
-- `UpdateSpeed` 传入的车速单位是 **`0.1 km/h`**（正常行驶 `70 km/h` 对应数值 `700`），但原代码门限写死为 `30 ~ 120`（按 `km/h` 编写），导致实际允许范围变成了 `3 ~ 12 km/h`。
-- 在 `speed_enable = true` 下，正常行驶车速（如 `700`）在第一帧就直接判定为越界，立刻触发根因一将 `is_connect_` 锁死。
+- **修改前**：
+  ```cpp
+  if(speed_enable_ && (veispeed < 30 || veispeed > 120))
+  ```
+  `UpdateSpeed` 传入的车速单位是 **`0.1 km/h`**（如 `700` = `70.0 km/h`），但原代码按 `km/h` 写死为 `30 ~ 120`，实际允许区间变成了 `3 ~ 12 km/h`，正常行驶车速在第一帧就直接越界。
+- **修改后**：
+  ```cpp
+  constexpr uint16_t min_speed_tenths_kmh = 300;
+  constexpr uint16_t max_speed_tenths_kmh = 1200;
+  ```
+- **为什么合理**：用带单位后缀的常量 `*_tenths_kmh` 显式约束量纲，将门限对齐为 `300 ~ 1200`（即 `30.0 ~ 120.0 km/h`），与 `UpdateSpeed` 上游协议保持一致。
 
 ### 根因三：跨线程数据竞争与边界缺失
-- `is_connect_` 与车速变量在 `RecvYBusMsg` 线程、`OnAdasInfo` 线程与 `OnVideoFrame` 线程之间跨线程读写，原代码使用普通 `bool` / `uint16_t`，存在数据竞争。
-- 原 `RecvYBusMsg` 直接 `memcpy(&veispeed, _data, _data_len)`，缺少 `_data != nullptr` 与 `_data_len == sizeof(uint16_t)` 校验。
+- **修改前**：
+  ```cpp
+  // 成员变量
+  bool is_connect_ = false;
+  uint16_t veispeed = 40;
+
+  // RecvYBusMsg 中
+  if(_desc == "UpdateSpeed"){
+      memcpy(&veispeed, _data, _data_len);
+  ```
+  `is_connect_` 与 `veispeed` 在 `RecvYBusMsg`、`OnAdasInfo`、`OnVideoFrame` 等多个线程间读写，未使用原子类型；且 `memcpy` 未校验 `_data` 与 `_data_len`。
+- **修改后**：
+  ```cpp
+  // 成员变量
+  std::atomic<bool> is_connect_{false};
+  std::atomic<uint16_t> vehicle_speed_tenths_kmh_{0};
+
+  // RecvYBusMsg 中
+  if(_desc == "UpdateSpeed" && _data != nullptr && _data_len == sizeof(uint16_t)){
+      uint16_t speed;
+      std::memcpy(&speed, _data, sizeof(speed));
+      vehicle_speed_tenths_kmh_.store(speed);
+  ```
+- **为什么合理**：`std::atomic` 消除了跨线程读写的未定义行为（Data Race），`vehicle_speed_tenths_kmh_` 命名也统一了单位语义；`nullptr` 与 `sizeof(uint16_t)` 校验防止了异常消息导致的越界拷贝。
 
 ## 4. 修复方案
 
