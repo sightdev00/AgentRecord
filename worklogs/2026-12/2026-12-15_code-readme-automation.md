@@ -3,6 +3,7 @@
 - **日期**：2026-12-15
 - **执行 Agent**：AGY
 - **Session ID**：`d244bdd6-d85f-41ad-8496-0e8777c78f23`
+- **Session 记录路径**：`/home/dell/.gemini/antigravity-cli/brain/d244bdd6-d85f-41ad-8496-0e8777c78f23/.system_generated/logs/transcript.jsonl`
 - **任务目标**：将 `代码库清单.md` 改名为 `README.md` 并按代码管理规范重构内容，同时建立动态扫描脚本与 `crontab` 定时任务，确保日常移动/整理文件夹后索引自动保持同步。
 - **验证状态**：已验证
 
