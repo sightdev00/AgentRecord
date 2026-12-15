@@ -1,6 +1,7 @@
 # ADAS `speed_enable` 开启后视频流断流问题修复
 
 - **日期**：2026-12-15
+- **执行 Agent**：AGY
 - **Session ID**：`d0336012-14f9-4b0f-b410-84e77af65084`
 - **Session 记录路径**：`/home/dell/.gemini/antigravity-cli/brain/d0336012-14f9-4b0f-b410-84e77af65084/.system_generated/logs/transcript.jsonl`
 - **项目**：`yjy/ai/vision_platform/algo-runtime/Hi3519DV500`
@@ -9,17 +10,55 @@
   - `algo/adas_core/src/adas_proc/adas_app/adas_app.cpp`
   - `algo/adas_core/src/perception/fusion/sensor_sync.cpp`
 
-## 1. Agent 帮我改了什么问题
+## 1. 现象与问题背景
 
-解决了配置中将 `speed_enable` 从 `false` 改为 `true` 后，视频流中断并持续报 `SyncVideoInfo timeout` 的问题。
+将配置文件中 `vehicle.speed_enable` 从 `false` 改为 `true` 后，视频流出现断流，下游持续报：
+`[SyncVideoInfo:233] SyncVideoInfo timeout`
 
-## 2. 问题的本质在哪里
+而 `speed_enable = false` 时视频流完全正常。
 
-1. **状态锁死（最致命）**：原 `OnVideoFrame` 逻辑在车速超出门限时直接将全局连接状态 `is_connect_` 置为 `false`，且没有任何自动恢复 `is_connect_ = true` 的逻辑。一旦车速瞬时越界，后续即使车速恢复正常，视频流也会被永久切断，导致下游无图像输入而触发 `SyncVideoInfo timeout`。
-2. **车速单位不一致**：`UpdateSpeed` 传入的车速单位为 `0.1 km/h`（例如 `700` 代表 `70 km/h`），但原代码按 `30 ~ 120` 判断，导致正常行驶车速直接被判定为越界并锁死连接。
+## 2. 上下游调用链与同步原理
 
-## 3. 修复方案
+1. **车速接收**：`RecvYBusMsg`（`adas_app.cpp:275-283`）接收 `"UpdateSpeed"` 消息，传入的 `uint16_t` 车速单位为 **`0.1 km/h`**（例如 `700` 表示 `70.0 km/h`）。
+2. **视频帧入口**：`OnVideoFrame`（`adas_app.cpp:1140-1184`）每帧被视频源回调，决定是否调用 `adas_proc_->UpdateImage(...)` 向下游推帧。
+3. **下游感知与融合同步**：
+   - `AdasProcImpl::UpdateImage` → `SceneFlowImpl::UpdateImage` 将图像分发给目标检测（`obj_detector_`）和车道线检测（`curve_detector_`），结果分别写入 `buf_video_object_` 和 `buf_video_curve_`。
+   - `SensorSynchronizer::Impl::SyncVideoInfo`（`sensor_sync.cpp:184-238`）通过 `SyncRead(std::chrono::milliseconds(500))` 阻塞等待 `buf_video_curve_` 和 `buf_video_object_` 同时非空，并做时间戳对齐（`|video_objs_tick - video_curves_tick| <= 150`）。若 500ms 内等不到数据，则打印 `SyncVideoInfo timeout`。
 
-- **解耦连接状态与车速门限**：不再修改 `is_connect_`，改用局部条件 `speed_allows_frames` 按帧判断是否推流，车速回到正常区间后视频流自动恢复。
-- **修正单位门限**：将车速有效区间修正为 `300 ~ 1200`（`0.1 km/h`，即 `30 ~ 120 km/h`）。
-- **并发与边界保护**：将 `is_connect_` 和 `vehicle_speed_tenths_kmh_` 改为 `std::atomic`，在 `UpdateSpeed` 增加空指针与长度校验，并补充每 3 秒一次的 `video frames` 统计日志。
+## 3. 代码层面与原理层面的根因
+
+### 根因一：状态机不可逆锁死（最致命）
+- **原代码**：
+  ```cpp
+  if(speed_enable_ && (veispeed < 30 || veispeed > 120))
+      is_connect_ = false;
+
+  if (is_connect_){
+      adas_proc_->UpdateImage(img.data, ac::GetImageSize(img.header), tickcount);
+  }
+  ```
+- **原理分析**：`is_connect_` 是全局视频连接状态标志。原代码将“连接状态”与“车速门限”强耦合，且**只有置 `false` 的分支，没有任何恢复 `is_connect_ = true` 的逻辑**。只要任意一帧（例如刚启动时初始值或瞬时波动）触发越界，`is_connect_` 就会被永久锁死为 `false`。此后即使车速恢复正常，`UpdateImage` 也不会再被调用，下游 `buf_video_curve_` 与 `buf_video_object_` 彻底断流，必然持续触发 `SyncVideoInfo timeout`。
+
+### 根因二：物理量纲/单位错配
+- `UpdateSpeed` 传入的车速单位是 **`0.1 km/h`**（正常行驶 `70 km/h` 对应数值 `700`），但原代码门限写死为 `30 ~ 120`（按 `km/h` 编写），导致实际允许范围变成了 `3 ~ 12 km/h`。
+- 在 `speed_enable = true` 下，正常行驶车速（如 `700`）在第一帧就直接判定为越界，立刻触发根因一将 `is_connect_` 锁死。
+
+### 根因三：跨线程数据竞争与边界缺失
+- `is_connect_` 与车速变量在 `RecvYBusMsg` 线程、`OnAdasInfo` 线程与 `OnVideoFrame` 线程之间跨线程读写，原代码使用普通 `bool` / `uint16_t`，存在数据竞争。
+- 原 `RecvYBusMsg` 直接 `memcpy(&veispeed, _data, _data_len)`，缺少 `_data != nullptr` 与 `_data_len == sizeof(uint16_t)` 校验。
+
+## 4. 修复方案
+
+1. **解耦连接状态与车速门限**：
+   - 不再修改 `is_connect_`，改用局部条件 `speed_allows_frames = !speed_enable_ || (speed >= 300 && speed <= 1200)` 按帧控制是否推流；车速越界时仅跳过当前帧，车速回到区间后自动恢复推流。
+2. **修正单位门限**：
+   - 将有效车速区间修正为 `min_speed_tenths_kmh = 300` 到 `max_speed_tenths_kmh = 1200`（对应 `30 ~ 120 km/h`）。
+3. **并发与边界保护**：
+   - 将 `is_connect_` 改为 `std::atomic<bool>`，车速改为 `std::atomic<uint16_t> vehicle_speed_tenths_kmh_{0}`。
+   - 在 `RecvYBusMsg` 中增加 `_data != nullptr && _data_len == sizeof(uint16_t)` 校验。
+4. **可观测性增强**：
+   - 在 `OnVideoFrame` 中增加每 3 秒打印一次的 `video frames: received=... forwarded=... connect=... speed_enable=... speed_0.1kmh=... speed_allows_frames=...` 日志，配合 `SyncVideoInfo timeout: queued_curves=... queued_objects=...`，可快速区分“上游未推帧”与“下游检测耗时超过 500ms”。
+
+## 5. 验证结果
+
+- 合入 `fix/adas-app-speed-enable-video-stream`（`0bf93d3`）后，测试反馈通过。
