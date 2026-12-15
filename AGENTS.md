@@ -4,8 +4,9 @@ AgentRecord is a narrow, personal repository for durable analysis of agents them
 
 When adding or revising content:
 
-1. Put new substantive writing in `analyses/`.
-2. Do not create new top-level directories or new asset types without first presenting an exact change list to the user.
+1. Put new substantive mechanism writing in `analyses/`.
+2. Put daily multi-agent task records (AGY, Codex, Qwen, etc.) in `worklogs/YYYY-MM/YYYY-MM-DD_<topic>.md` following `_meta/worklog-template.md`, and run `scripts/update_worklog_index.py` to refresh `worklogs/README.md`. Keep `analyses/` and `worklogs/` strictly separated.
+3. Do not create other new top-level directories or new asset types without first presenting an exact change list to the user.
 3. Before writing from a conversation or task, inspect the ownership map in `README.md`, `_meta/writing-guide.md`, and the existing analyses. A valid review outcome may be no repository change.
 4. Apply this admission order: without stable evidence or a traceable artifact, do not record it; for the same core question, revise its owning analysis; create a new analysis only for an independent question with its own evidence, competing explanation, and validity boundary.
 5. Keep one authoritative analysis for each core question. Other analyses should link to it and state their interface, not duplicate its argument or evidence map.

@@ -54,13 +54,22 @@ AgentRecord/
 ├── README.en.md
 ├── AGENTS.md
 ├── LICENSE
-├── analyses/              # 已形成独立判断的 Agent 基础分析
+├── analyses/              # 已形成独立判断的 Agent 基础分析（高门槛、低频修订）
+├── worklogs/              # 多 Agent（AGY / Codex / Qwen 等）日常工作记录（按月归档）
+│   └── README.md          # 自动生成的工作记录总览索引
+├── scripts/               # 索引自动维护脚本
+│   └── update_worklog_index.py
 └── _meta/
     ├── writing-guide.md   # 最小写作与证据规范
-    └── analysis-template.md
+    ├── analysis-template.md
+    └── worklog-template.md
 ```
 
-根 README 直接维护全部分析索引，不再为目录层级额外维护索引文件。
+根 README 直接维护全部分析索引；[`worklogs/README.md`](./worklogs/README.md) 由 [`scripts/update_worklog_index.py`](./scripts/update_worklog_index.py) 自动维护。
+
+## 多 Agent 工作记录
+
+日常由 AGY、Codex、Qwen 等 Agent 完成的工程任务、配置变更与脚本开发，按 `worklogs/YYYY-MM/YYYY-MM-DD_<简短主题>.md` 归档（模板见 [`_meta/worklog-template.md`](./_meta/worklog-template.md)），与 `analyses/` 严格隔离。总览见 [工作记录索引](./worklogs/README.md)。
 
 ## 当前分析
 
